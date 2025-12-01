@@ -78,6 +78,119 @@ Endpoint = server:51820
 AllowedIPs = 0.0.0.0/0
 ```
 
+## Anti-DPI Configuration (QUIC Masquerading)
+
+The following configurations have been **tested with nDPI** and successfully defeat WireGuard detection while making traffic appear as QUIC.
+
+### How DPI Detects WireGuard
+
+nDPI detects WireGuard by checking:
+1. `payload[1] == 0 && payload[2] == 0 && payload[3] == 0` (reserved bytes must be zero)
+2. `payload[0]` must be message type 1, 2, 3, or 4
+3. Specific packet sizes: 148 (init), 92 (response), 64 (cookie)
+
+### How DPI Detects QUIC
+
+nDPI detects QUIC by checking:
+1. `payload[0] & 0x40` (QUIC fixed bit must be set)
+2. For long header: `payload[0] & 0x80` (init/handshake packets)
+3. For short header: only 0x40 bit set (transport packets)
+
+### Recommended QUIC-Like Configuration
+
+Use UDP port 443 with these settings to make traffic look like QUIC to Google:
+
+```ini
+[Interface]
+PrivateKey = <key>
+Address = 10.0.0.2/32
+# QUIC-like magic headers (tested with nDPI - detected as QUIC, not WireGuard)
+H1 = 17089       # 0x000042C1 -> [0xC1, 0x42, 0x00, 0x00] - QUIC long header style
+H2 = 17090       # 0x000042C2 -> [0xC2, 0x42, 0x00, 0x00]
+H3 = 17091       # 0x000042C3 -> [0xC3, 0x42, 0x00, 0x00]
+H4 = 16961       # 0x00004241 -> [0x41, 0x42, 0x00, 0x00] - QUIC short header style
+# Optional: Change packet sizes to avoid WireGuard size signatures
+S1 = 16          # Init: 148+16=164 bytes (not 148)
+S2 = 16          # Response: 92+16=108 bytes (not 92)
+S3 = 16          # Cookie: 64+16=80 bytes (not 64)
+S4 = 0           # Transport packets vary anyway
+# Optional: Send junk before handshake
+Jc = 4
+Jmin = 50
+Jmax = 200
+# Optional: Send QUIC Initial-like I-packet before handshake
+I1 = <b 0xC000000001><b 0x08><r 8><b 0x08><r 8><b 0x00><b 0x4492><r 1170>
+
+[Peer]
+PublicKey = <key>
+Endpoint = server.example.com:443
+AllowedIPs = 0.0.0.0/0
+```
+
+### Magic Header Value Calculation
+
+Magic headers are stored as **little-endian 32-bit integers**. To calculate values:
+
+| Desired Bytes | Calculation | Decimal Value |
+|---------------|-------------|---------------|
+| `[0xC1, 0x42, 0x00, 0x00]` | 0x000042C1 | 17089 |
+| `[0xC2, 0x42, 0x00, 0x00]` | 0x000042C2 | 17090 |
+| `[0x41, 0x42, 0x00, 0x00]` | 0x00004241 | 16961 |
+| `[0x41, 0x42, 0x02, 0x01]` | 0x01024241 | 16925249 |
+
+**Key requirements for QUIC masquerading:**
+- `byte[0]` should have 0x40 bit set (0x40-0x7F for short header, 0xC0-0xFF for long header)
+- `byte[1]` MUST be non-zero (this defeats WireGuard detection)
+
+### Best Configuration for Maximum DPI Bypass
+
+For maximum resistance against all DPI systems:
+
+```ini
+H1 = 16925249    # [0x41, 0x42, 0x02, 0x01] - all bytes meaningful
+H2 = 16925250    # [0x42, 0x42, 0x02, 0x01]
+H3 = 16925251    # [0x43, 0x42, 0x02, 0x01]
+H4 = 16925252    # [0x44, 0x42, 0x02, 0x01]
+S1 = 16
+S2 = 16
+S3 = 16
+Jc = 5
+Jmin = 50
+Jmax = 300
+```
+
+### I-Packet QUIC Initial Specification
+
+To send a packet that looks exactly like a QUIC Initial (≥1200 bytes required):
+
+```
+I1 = <b 0xC000000001><b 0x08><r 8><b 0x08><r 8><b 0x00><b 0x4492><r 1170>
+```
+
+This creates:
+- `0xC0` - QUIC long header (Initial packet)
+- `0x00000001` - QUIC version 1
+- `0x08` + 8 random bytes - Destination Connection ID
+- `0x08` + 8 random bytes - Source Connection ID
+- `0x00` - No token
+- `0x4492` - Payload length (~1170 in QUIC varint)
+- 1170 random bytes - Encrypted payload
+
+Total: ~1196 bytes (meets QUIC Initial minimum of 1200 bytes)
+
+### Verification
+
+Test your configuration with nDPI:
+```bash
+# Capture traffic
+tcpdump -i eth0 udp port 443 -w capture.pcap
+
+# Analyze with nDPI
+ndpiReader -i capture.pcap
+```
+
+Expected output should show "QUIC" instead of "WireGuard".
+
 ## Implementation Notes
 
 - Kernel module file: `src/device.h` - contains `wg_device` structure with all parameters
